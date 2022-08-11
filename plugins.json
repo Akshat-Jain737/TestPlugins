@@ -1,0 +1,25 @@
+[
+    {
+        "iconUrl": "https://github.com/SaurabhKaperwan/CSX/raw/refs/heads/master/VegaMovies/icon.jpg",
+        "fileHash": "sha256-71a04370f63fd619ebab135cea4cd8cee80d6321001cdaed14211c06cd7e5712",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Akshat-Jain737/TestPlugins",
+        "fileSize": 72340,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Akshat-Jain737"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie",
+            "AsianDrama",
+            "Anime"
+        ],
+        "version": 19,
+        "internalName": "headphone",
+        "description": "VegaMovies + RogMovies",
+        "url": "https://raw.githubusercontent.com/Akshat-Jain737/TestPlugins/builds/headphone.cs3",
+        "name": "headphone"
+    }
+]
