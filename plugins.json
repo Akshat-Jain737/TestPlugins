@@ -1,0 +1,47 @@
+[
+    {
+        "iconUrl": "https://github.com/SaurabhKaperwan/CSX/raw/refs/heads/master/VegaMovies/icon.jpg",
+        "fileHash": "sha256-c85a6b34236aa264e37635c8b0364fe9f1ec9f54417b07b03acaa438d263850f",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Akshat-Jain737/TestPlugins",
+        "fileSize": 71709,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Akshat-Jain737"
+        ],
+        "tvTypes": [
+            "TvSeries",
+            "Movie",
+            "AsianDrama",
+            "Anime"
+        ],
+        "version": 19,
+        "internalName": "headphone",
+        "description": "VegaMovies + RogMovies",
+        "url": "https://raw.githubusercontent.com/Akshat-Jain737/TestPlugins/builds/headphone.cs3",
+        "name": "headphone"
+    },
+    {
+        "iconUrl": "https://raw.githubusercontent.com/Akshat-Jain737/TestPlugins/master/vegaplay/icon.jpg",
+        "fileHash": "sha256-d2bdff10b2181fbb6e0c36d08e1f708be3b5558e83e3b37568bf788fba5757e3",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/Akshat-Jain737/TestPlugins",
+        "fileSize": 67881,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Akshat-Jain737"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "AsianDrama"
+        ],
+        "version": 1,
+        "internalName": "vegaplay",
+        "description": "VegaPlay - stream VegaMovies titles with multi-audio HLS",
+        "url": "https://raw.githubusercontent.com/Akshat-Jain737/TestPlugins/builds/vegaplay.cs3",
+        "name": "vegaplay"
+    }
+]
