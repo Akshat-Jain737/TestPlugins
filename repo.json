@@ -1,6 +1,6 @@
 {
     "name": "My VegaMovies Repo",
-    "description": "Self-maintained VegaMovies extension for vegamovies.lease",
+    "description": "VegaMovies and RogMovies, with self-healing domain discovery",
     "manifestVersion": 1,
     "pluginLists": [
         "https://raw.githubusercontent.com/Akshat-Jain737/TestPlugins/builds/plugins.json"

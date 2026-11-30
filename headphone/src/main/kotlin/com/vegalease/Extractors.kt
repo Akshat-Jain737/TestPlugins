@@ -4,7 +4,9 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import java.net.URI
 import com.lagradost.api.Log
+import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
@@ -13,6 +15,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
@@ -60,22 +64,131 @@ suspend fun getLatestBaseUrl(baseUrl: String, source: String): String {
     return urls[source]?.takeIf { it.isNotBlank() } ?: baseUrl
 }
 
+// Both live sites link to vglist.pics as their index, and it carries a button
+// per site whose destination sits in plain JS on the page -- one request, one
+// regex, no WebView. Note vglist.nl is a different, stale chain (three landing
+// pages deep, no RogMovies link at all); .pics is the live one.
+//
+// The URL it hands back is usually a forwarder rather than the site itself
+// (vegamovies -> vegamovies.free -> vegamovies.latino), so follow it and keep
+// wherever it actually lands.
+private const val VGLIST = "https://vglist.pics/?re="
+
+// The page redirects with a meta refresh and repeats the target in a
+// "Click here if not redirected" link, so try both before falling back to
+// scanning for any non-boilerplate URL.
+private val vglistMetaRefreshRegex =
+    Regex("""http-equiv=["']refresh["'][^>]*url=([^"'>\s]+)""", RegexOption.IGNORE_CASE)
+private val vglistManualLinkRegex =
+    Regex("""href=["']([^"']+)["'][^>]*class=["'][^"']*manual-link""", RegexOption.IGNORE_CASE)
+private val bareUrlRegex =
+    Regex("""https?://[a-z0-9.-]+\.[a-z]{2,}[^"'\s<>]*""", RegexOption.IGNORE_CASE)
+private val vglistNoiseRegex =
+    Regex("""google|gstatic|cloudflare|jsdelivr|w3\.org|schema\.org|jquery|fontawesome""",
+        RegexOption.IGNORE_CASE)
+
+private val resolvedDomains = ConcurrentHashMap<String, String>()
+
+// Returns null rather than throwing, so a caller that cannot resolve simply
+// keeps the domain it already had.
+suspend fun resolveSiteUrl(key: String): String? {
+    resolvedDomains[key]?.let { return it }
+    return try {
+        val page = app.get("$VGLIST$key", timeout = 15L).text
+        val target = vglistMetaRefreshRegex.find(page)?.groupValues?.get(1)
+            ?: vglistManualLinkRegex.find(page)?.groupValues?.get(1)
+            ?: bareUrlRegex.findAll(page)
+                .map { it.value }
+                .firstOrNull { !vglistNoiseRegex.containsMatchIn(it) }
+            ?: return null
+
+        val response = app.get(target, timeout = 20L)
+        if (!response.isSuccessful) return null
+        getBaseUrl(response.url)
+            .takeIf { it.startsWith("http") }
+            ?.also {
+                resolvedDomains[key] = it
+                Log.d("Vega", "vglist resolved $key -> $it")
+            }
+    } catch (e: Exception) {
+        Log.d("Vega", "vglist lookup failed for $key: ${e.message}")
+        null
+    }
+}
+
 const val PLAYDRIVE_MISSING = "playdrive-missing"
 
 private const val RESOLVED_LINK_TTL_MS = 5 * 60 * 1000L
 private val resolvedLinks = ConcurrentHashMap<String, Pair<Long, List<ExtractorLink>>>()
+private val intermediateLinks = ConcurrentHashMap<String, Pair<Long, String>>()
 private val prefetchScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+// A TTL alone never frees anything -- it only makes a stale entry unreadable.
+// Sweep on write so a long browsing session does not accumulate every link it
+// has ever looked at.
+private fun pruneLinkCaches() {
+    val cutoff = System.currentTimeMillis() - RESOLVED_LINK_TTL_MS
+    resolvedLinks.entries.removeAll { it.value.first < cutoff }
+    intermediateLinks.entries.removeAll { it.value.first < cutoff }
+}
+
+// Unbounded fan-out means a 12-quality page opens 12 resolution chains at
+// once, each of which can hedge into a second request. Cap the top-level
+// chains so the tail does not blow out on mobile and we stay clear of the
+// hosts' rate limits. Only ever taken at the outermost level -- taking it
+// again inside a held permit would deadlock.
+val extractorGate = Semaphore(4)
+
+private val vcloudHrefRegex = Regex("href=\"([^\"]*vcloud[^\"]*)\"", RegexOption.IGNORE_CASE)
+
+// A movie page's download button points at an intermediate page whose only
+// useful content is a single vcloud href. Walking that hop at load time cost
+// one request per quality before the page could even open, so it happens at
+// play time instead.
+private suspend fun intermediateVCloudHref(url: String): String? {
+    intermediateLinks[url]?.let { (foundAt, href) ->
+        if (System.currentTimeMillis() - foundAt < RESOLVED_LINK_TTL_MS) return href
+    }
+    val html = try {
+        app.get(url, timeout = 10L).text
+    } catch (e: Exception) {
+        Log.d("Vega", "intermediate fetch failed: ${e.message}")
+        return null
+    }
+    val href = vcloudHrefRegex.find(html)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+    if (href != null) {
+        pruneLinkCaches()
+        intermediateLinks[url] = System.currentTimeMillis() to href
+    }
+    return href
+}
+
+suspend fun resolveIntermediateLink(
+    url: String,
+    label: String?,
+    subtitleCallback: (SubtitleFile) -> Unit,
+    callback: (ExtractorLink) -> Unit
+) {
+    val vcloud = intermediateVCloudHref(url)
+    if (vcloud != null) VCloud(label).getUrl(vcloud, "", subtitleCallback, callback)
+    else loadExtractor(url, "", subtitleCallback, callback)
+}
+
 // Resolution is the slow part of pressing Play, so start it while the user is
-// still looking at the movie page. Results land in resolvedLinks.
-fun prefetchVCloudLinks(sources: List<String>) {
-    val now = System.currentTimeMillis()
-    sources.forEach { source ->
-        val cached = resolvedLinks[source]
-        if (cached != null && now - cached.first < RESOLVED_LINK_TTL_MS) return@forEach
+// still looking at the movie page. Results land in resolvedLinks, which
+// VCloud.getUrl replays with zero hops. The label has to be carried through:
+// resolvedLinks is keyed on url alone, so a prefetch that dropped it would
+// serve back links with a blank quality header.
+fun prefetchIntermediateLinks(sources: List<Pair<String, String?>>) {
+    sources.forEach { (url, label) ->
         prefetchScope.launch {
             try {
-                VCloud().getUrl(source, "", {}, {})
+                val vcloud = intermediateVCloudHref(url) ?: return@launch
+                val cached = resolvedLinks[vcloud]
+                if (cached != null &&
+                    System.currentTimeMillis() - cached.first < RESOLVED_LINK_TTL_MS
+                ) return@launch
+                VCloud(label).getUrl(vcloud, "", {}, {})
             } catch (e: Exception) {
                 Log.d("Vega", "prefetch failed: ${e.message}")
             }
@@ -109,38 +222,36 @@ suspend fun hedgedGet(url: String, hedgeAfterMs: Long = 3000L): String = corouti
 // the page. Read the key rather than hardcoding it, so a key rotation does not
 // break us — only a change of scheme would.
 suspend fun resolvePlayDrive(embedUrl: String, callback: (ExtractorLink) -> Unit) {
-    // Temporary diagnostic: surface where resolution fails as a visible entry
-    // instead of returning silently.
-    suspend fun fail(stage: String) = callback(
-        newExtractorLink("PlayDrive", "PlayDrive FAIL: $stage", embedUrl, ExtractorLinkType.VIDEO) {
-            this.quality = Qualities.Unknown.value
-        }
-    )
+    // Block body, so the return type is Unit whatever Log.d hands back and
+    // every `return bail(...)` below type-checks.
+    fun bail(stage: String) {
+        Log.d("Vega", "playdrive gave up: $stage")
+    }
 
-    if (embedUrl == PLAYDRIVE_MISSING) return fail("no Watch Online link on page")
+    if (embedUrl == PLAYDRIVE_MISSING) return bail("no Watch Online link on page")
 
     val html = try {
         hedgedGet(embedUrl)
     } catch (e: Exception) {
-        return fail("fetch ${e.javaClass.simpleName}")
+        return bail("fetch ${e.javaClass.simpleName}")
     }
-    val key = Regex("__PA_SEAL_KEY__\\s*=\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-        ?: return fail("no seal key (${html.length}B)")
+    val key = sealKey(html) ?: return bail("no seal key (${html.length}B)")
     val sealed = Regex("\"video_url\"\\s*:\\s*\"(pa!~[^\"]+)\"").find(html)?.groupValues?.get(1)
-        ?: return fail("no video_url")
+        ?: return bail("no video_url")
     val master = unseal(sealed, key)?.takeIf { it.startsWith("http") }
-        ?: return fail("unseal failed")
+        ?: return bail("unseal failed")
 
     // Audio is a separate rendition group in the master, so pointing the player
     // at an individual variant would give silent video. Keep the adaptive
-    // master and label it with its best resolution instead.
-    val best = try {
-        Regex("RESOLUTION=\\d+x(\\d+)")
-            .findAll(app.get(master, referer = embedUrl, timeout = 15L).text)
-            .mapNotNull { it.groupValues[1].toIntOrNull() }
-            .maxOrNull()
-    } catch (e: Exception) {
-        null
+    // master and label it with its best resolution instead. That label is the
+    // only reason to fetch the master, so never let it hold the link back --
+    // on a miss the player still gets the same adaptive stream, just unlabelled.
+    val best = withTimeoutOrNull(1000L) {
+        try {
+            bestVariantQuality(app.get(master, referer = embedUrl, timeout = 15L).text)
+        } catch (e: Exception) {
+            null
+        }
     }
 
     callback(
@@ -156,6 +267,123 @@ suspend fun resolvePlayDrive(embedUrl: String, callback: (ExtractorLink) -> Unit
     )
 }
 
+private val streamInfRegex = Regex("#EXT-X-STREAM-INF:([^\\r\\n]*)")
+private val stableVariantIdRegex = Regex("STABLE-VARIANT-ID=\"?(\\d{3,4})[pP]")
+private val resolutionRegex = Regex("RESOLUTION=(\\d+)x(\\d+)")
+
+// These masters are letterboxed: the 1080p rendition is advertised as
+// 1918x884 and the 720p one as 1280x590, so the height is not the name the
+// site (or the user) knows the rendition by. Trust STABLE-VARIANT-ID, which
+// carries the real label, and fall back to the width.
+private fun variantQuality(attributes: String): Int? {
+    stableVariantIdRegex.find(attributes)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+    val resolution = resolutionRegex.find(attributes) ?: return null
+    val width = resolution.groupValues[1].toIntOrNull() ?: return null
+    val height = resolution.groupValues[2].toIntOrNull()
+    return when {
+        width >= 3600 -> 2160
+        width >= 2400 -> 1440
+        width >= 1800 -> 1080
+        width >= 1200 -> 720
+        width >= 800 -> 480
+        width >= 600 -> 360
+        else -> height
+    }
+}
+
+fun bestVariantQuality(masterPlaylist: String): Int? =
+    streamInfRegex.findAll(masterPlaylist)
+        .mapNotNull { variantQuality(it.groupValues[1]) }
+        .maxOrNull()
+
+private fun sealKey(html: String): String? =
+    Regex("__PA_SEAL_KEY__\\s*=\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+
+data class PlayDriveEpisode(
+    val season: Int,
+    val episode: Int,
+    val url: String,
+    val title: String? = null,
+    val overview: String? = null,
+    val thumbnail: String? = null,
+)
+
+private data class PaSeries(
+    val seasons: Map<String, PaSeason>? = null,
+)
+
+private data class PaSeason(
+    val number: Int? = null,
+    val episodes: Map<String, PaEpisode>? = null,
+)
+
+private data class PaEpisode(
+    val number: Int? = null,
+    val title: String? = null,
+    val overview: String? = null,
+    val still: String? = null,
+)
+
+private val episodePathRegex = Regex("/s-?\\d+/ep-?\\d+/?$", RegexOption.IGNORE_CASE)
+
+// A series embed page ships the whole show in window.__PA_SERIES__, so one
+// fetch gives every episode of every season. Each episode has its own
+// /s-01/ep-01 page that resolvePlayDrive can handle at play time, which keeps
+// the signed master URL fresh instead of pinning one at load time.
+suspend fun playDriveEpisodes(embedUrl: String): List<PlayDriveEpisode> {
+    val html = try {
+        app.get(embedUrl, timeout = 15L).text
+    } catch (e: Exception) {
+        Log.d("Vega", "playdrive series fetch failed: ${e.message}")
+        return emptyList()
+    }
+    val series = extractJsObject(html, "__PA_SERIES__")
+        ?.let { tryParseJson<PaSeries>(it) }
+        ?: return emptyList()
+    val base = embedUrl.trimEnd('/').replace(episodePathRegex, "")
+
+    return series.seasons.orEmpty().flatMap { (seasonKey, season) ->
+        val seasonNumber = season.number ?: seasonKey.toIntOrNull() ?: return@flatMap emptyList()
+        season.episodes.orEmpty().mapNotNull { (episodeKey, episode) ->
+            val episodeNumber = episode.number ?: episodeKey.toIntOrNull() ?: return@mapNotNull null
+            PlayDriveEpisode(
+                season = seasonNumber,
+                episode = episodeNumber,
+                url = "$base/s-%02d/ep-%02d".format(seasonNumber, episodeNumber),
+                title = episode.title,
+                overview = episode.overview,
+                thumbnail = episode.still,
+            )
+        }
+    }.sortedWith(compareBy({ it.season }, { it.episode }))
+}
+
+// The page assigns these as `window.X = {...};` inline, so take the balanced
+// object rather than trying to regex a nested JSON blob out of it.
+private fun extractJsObject(html: String, name: String): String? {
+    val marker = Regex("window\\.$name\\s*=\\s*\\{").find(html) ?: return null
+    var depth = 0
+    var inString = false
+    var escaped = false
+    var index = marker.range.last
+    while (index < html.length) {
+        val c = html[index]
+        when {
+            escaped -> escaped = false
+            inString && c == '\\' -> escaped = true
+            c == '"' -> inString = !inString
+            inString -> {}
+            c == '{' -> depth++
+            c == '}' -> {
+                depth--
+                if (depth == 0) return html.substring(marker.range.last, index + 1)
+            }
+        }
+        index++
+    }
+    return null
+}
+
 private fun unseal(sealed: String, key: String): String? = try {
     val raw = android.util.Base64.decode(
         sealed.removePrefix("pa!~"),
@@ -164,6 +392,17 @@ private fun unseal(sealed: String, key: String): String? = try {
     String(ByteArray(raw.size) { (raw[it].toInt() xor key[it % key.length].code).toByte() })
 } catch (e: Exception) {
     null
+}
+
+private fun mirrorPriority(text: String, link: String): Int = when {
+    link.contains("pixeldra") -> 0
+    text.contains("FSL Server") -> 1
+    text.contains("FSLv2") -> 2
+    text.contains("Mega Server") -> 3
+    text.contains("Download File") -> 4
+    text.contains("BuzzServer") -> 5
+    text.contains("Gofile") -> 6
+    else -> 7
 }
 
 open class VCloud(private val labelHint: String? = null) : ExtractorApi() {
@@ -251,31 +490,52 @@ open class VCloud(private val labelHint: String? = null) : ExtractorApi() {
             )
         }
 
-        document.select("h2 a.btn").amap {
-            val link = it.attr("href")
-            val text = it.text()
+        // Pixeldrain first, then FSL. Both are already resolved by this point --
+        // Pixeldrain's URL is synthesised from the inline `var pxl` and FSL is a
+        // plain href -- so neither costs a request, and emitting them in that
+        // order puts the two fastest mirrors at the head of the player's list.
+        // The page's own order is arbitrary and `amap` made it worse by racing.
+        val ordered = document.select("h2 a.btn")
+            .sortedBy { mirrorPriority(it.text(), it.attr("href")) }
 
-            if (text.contains("FSL Server")) myCallback(link, "[FSL Server]")
-            else if (text.contains("FSLv2")) myCallback(link, "[FSLv2 Server]")
-            else if (text.contains("Mega Server")) myCallback(link, "[Mega Server]")
-            else if (text.contains("Download File")) myCallback(link)
-            else if (text.contains("BuzzServer")) {
-                val dlink = app.get("$link/download", referer = link, allowRedirects = false).headers["hx-redirect"] ?: ""
-                val baseUrl = getBaseUrl(link)
-                if(dlink != "") myCallback( baseUrl + dlink, "[BuzzServer]")
+        val costly = mutableListOf<Element>()
+        for (button in ordered) {
+            val link = button.attr("href")
+            val text = button.text()
+            when {
+                link.contains("pixeldra") -> {
+                    val pixelLink = extractPxlUrl(document.toString())
+                    if (pixelLink != null) {
+                        val baseUrlLink = getBaseUrl(pixelLink)
+                        val finalURL = if (pixelLink.contains("download", true)) pixelLink
+                        else "$baseUrlLink/api/file/${pixelLink.substringAfterLast("/")}?download"
+                        myCallback(finalURL, "[Pixeldrain]")
+                    }
+                }
+                text.contains("FSL Server") -> myCallback(link, "[FSL Server]")
+                text.contains("FSLv2") -> myCallback(link, "[FSLv2 Server]")
+                text.contains("Mega Server") -> myCallback(link, "[Mega Server]")
+                text.contains("Download File") -> myCallback(link)
+                // These two are the only mirrors that still need network, so
+                // they go last and run in parallel once the free ones are listed.
+                text.contains("BuzzServer") || text.contains("Gofile") -> costly.add(button)
+                else -> Log.d("Error", "No Server matched")
             }
-            else if (link.contains("pixeldra")) {
-                val pixelLink = extractPxlUrl(document.toString()) ?: return@amap
-                val baseUrlLink = getBaseUrl(pixelLink)
-                val finalURL = if (pixelLink.contains("download", true)) pixelLink
-                else "$baseUrlLink/api/file/${pixelLink.substringAfterLast("/")}?download"
-                myCallback(finalURL, "[Pixeldrain]")
+        }
+
+        costly.amap { button ->
+            val link = button.attr("href")
+            if (button.text().contains("BuzzServer")) {
+                val dlink = app.get("$link/download", referer = link, allowRedirects = false)
+                    .headers["hx-redirect"].orEmpty()
+                if (dlink.isNotEmpty()) myCallback(getBaseUrl(link) + dlink, "[BuzzServer]")
+            } else {
+                loadExtractor(link, "", subtitleCallback, emit)
             }
-            else if (text.contains("Gofile")) loadExtractor(link, "", subtitleCallback, emit)
-            else { Log.d("Error", "No Server matched") }
         }
 
         if (collected.isNotEmpty()) {
+            pruneLinkCaches()
             resolvedLinks[url] = System.currentTimeMillis() to collected.toList()
         }
     }

@@ -10,20 +10,130 @@ import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.api.Log
 import java.net.URI
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 open class VegaMoviesProvider : MainAPI() {
-    override var mainUrl = "https://vegamovies.lease"
+    override var mainUrl = "https://vegamovies.latino"
     override var name = "VegaMovies"
     override val hasMainPage = true
     override var lang = "hi"
     override val hasDownloadSupport = true
-    val cinemeta_url = "https://v3-cinemeta.strem.io/meta"
-    private val vcloudHrefRegex = Regex("href=\"([^\"]*vcloud[^\"]*)\"", RegexOption.IGNORE_CASE)
     private val headingTagRegex = Regex("h[1-6]")
+
+    // Which vglist.pics button this provider corresponds to.
+    protected open val vglistKey = "vegamovies"
+
+    // mainPage is a `val` built from mainUrl when the provider is constructed,
+    // so a domain resolved later would never reach the home rows. The paths are
+    // identical across domains, so swap just the host at request time.
+    private fun String.onCurrentDomain(): String =
+        replace(Regex("^https?://[^/]+"), mainUrl)
+
+    // The hardcoded domain stays the fast path: nothing consults vglist until a
+    // request actually fails, so a stale entry there cannot break a setup that
+    // works. On a failure, re-resolve once and retry.
+    protected suspend fun <T> withDomainRetry(block: suspend () -> T): T =
+        try {
+            block()
+        } catch (e: Exception) {
+            val fresh = resolveSiteUrl(vglistKey) ?: throw e
+            // Same domain back means the failure was not the domain's fault.
+            if (fresh == mainUrl) throw e
+            Log.d("Vega", "re-pointing $name: $mainUrl -> $fresh")
+            mainUrl = fresh
+            block()
+        }
+
+    // v3-cinemeta serves catalogue titles itself but 307s new releases on to
+    // cinemeta-live -- a second handshake on exactly the titles this site is
+    // full of (1.48s vs 0.19s for a fresh release). Neither host wins
+    // outright: live was the slower of the two for an old title.
+    private val cinemetaHosts = listOf(
+        "https://v3-cinemeta.strem.io/meta",
+        "https://cinemeta-live.strem.io/meta"
+    )
+
+    // Both image hosts put a width in the path, and both default to one far
+    // larger than the view showing it: TMDB grid posters at w500 (avg 139 KB,
+    // 21 to a row) and Cinemeta episode stills at w780 (avg 71 KB, one per
+    // episode). Ask for a width that matches the cell. Anything else -- the
+    // site's own wp-content uploads, say -- is left alone.
+    private val tmdbWidthRegex = Regex("""(image\.tmdb\.org/t/p/)(w\d+|original)(/)""")
+    private val metahubWidthRegex = Regex("""(episodes\.metahub\.space/\S*/)(w\d+)(\.jpg)""")
+
+    private fun String.tmdbThumb(width: String = "w342"): String =
+        tmdbWidthRegex.replace(this) { "${it.groupValues[1]}$width${it.groupValues[3]}" }
+
+    private fun String.episodeThumb(width: String = "w300"): String =
+        metahubWidthRegex.replace(this) { "${it.groupValues[1]}$width${it.groupValues[3]}" }
+
+    // The page already prints what Cinemeta would otherwise be asked for, as
+    // <strong>Label:</strong> value<br /> pairs -- "IMDb Rating:- 4.9/10",
+    // "Movie Name: April X", "Release Year: 2026". Reading them here is what
+    // lets a movie skip the Cinemeta round trip entirely. Cast, genres and the
+    // backdrop are genuinely absent from the page (the only "Genre" on it is
+    // the nav dropdown), so those are the ones given up.
+    private val pageRatingRegex =
+        Regex("""IMDb\s*Rating\s*:?-?\s*([\d.]+)""", RegexOption.IGNORE_CASE)
+    private val pageYearRegex =
+        Regex("""Release\s*Year\s*:\s*(?:</strong>)?\s*(\d{4})""", RegexOption.IGNORE_CASE)
+    private val pageNameRegex =
+        Regex("""(?:Movie|Series)\s*Name\s*:\s*(?:</strong>)?\s*([^<\r\n]{1,100})""", RegexOption.IGNORE_CASE)
+
+    // A third of a page is inline <style>/<script> the scrape never reads
+    // (38 KB of 118 KB on a series page). Drop it before Jsoup builds a DOM.
+    private val inlineStyleRegex =
+        Regex("<style[^>]*>.*?</style>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val inlineScriptRegex =
+        Regex("<script[^>]*>.*?</script>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+
+    private fun stripInlineAssets(html: String): String =
+        inlineScriptRegex.replace(inlineStyleRegex.replace(html, ""), "")
+
+    // Ask both hosts and keep the first usable answer. The first to respond
+    // may have responded "nothing", so a null is not the result -- keep
+    // waiting on the other one.
+    private suspend fun fetchMeta(
+        tvtype: String,
+        imdbId: String,
+        budgetMs: Long
+    ): ResponseData? = coroutineScope {
+        val attempts = cinemetaHosts.map { host ->
+            async {
+                try {
+                    tryParseJson<ResponseData>(
+                        app.get("$host/$tvtype/$imdbId.json", timeout = 10L).text
+                    )?.takeIf { !it.meta.name.isNullOrBlank() }
+                } catch (e: Exception) {
+                    null
+                }
+            }
+        }
+
+        val winner = withTimeoutOrNull(budgetMs) {
+            val pending = attempts.toMutableList()
+            var found: ResponseData? = null
+            while (pending.isNotEmpty() && found == null) {
+                val done = select<Deferred<ResponseData?>> {
+                    pending.forEach { attempt -> attempt.onAwait { attempt } }
+                }
+                pending.remove(done)
+                found = done.await()
+            }
+            found
+        }
+
+        // coroutineScope waits for every child, so a loser left running would
+        // hold load() open for its whole timeout no matter what we return.
+        attempts.forEach { it.cancel() }
+        winner
+    }
 
     override val supportedTypes = setOf(
         TvType.Movie,
@@ -32,18 +142,23 @@ open class VegaMoviesProvider : MainAPI() {
         TvType.Anime
     )
 
+    // "%s" takes a page suffix, not a number: the site 301s /page/1/ to the
+    // bare path, and the /category/ prefix costs another redirect on top.
     override val mainPage = mainPageOf(
-        "$mainUrl/page/%d/" to "Home",
-        "$mainUrl/category/web-series/netflix/page/%d/" to "Netflix",
-        "$mainUrl/category/web-series/disney-plus-hotstar/page/%d/" to "Disney Plus Hotstar",
-        "$mainUrl/category/web-series/amazon-prime-video/page/%d/" to "Amazon Prime"
+        "$mainUrl/%s" to "Home",
+        "$mainUrl/web-series/netflix/%s" to "Netflix",
+        "$mainUrl/web-series/disney-plus-hotstar/%s" to "Disney Plus Hotstar",
+        "$mainUrl/web-series/amazon-prime-video/%s" to "Amazon Prime"
     )
 
     override suspend fun getMainPage(
         page: Int,
         request: MainPageRequest
     ): HomePageResponse {
-        val url = request.data.format(page)
+        val requested = request.data.format(if (page <= 1) "" else "page/$page/")
+        // Key the cache on the path, so rows cached before a domain change are
+        // still reachable after it.
+        val url = requested.substringAfter("://").substringAfter("/")
         val now = System.currentTimeMillis()
 
         homeCache[url]?.let { (cachedAt, cached) ->
@@ -52,10 +167,15 @@ open class VegaMoviesProvider : MainAPI() {
             }
         }
 
-        val html = app.get(url, cacheTime = 10, cacheUnit = TimeUnit.MINUTES).text
+        // onCurrentDomain() is re-evaluated inside the block, so a retry after a
+        // re-point actually uses the new host.
+        val html = withDomainRetry { app.get(requested.onCurrentDomain()).text }
         val document = Jsoup.parse(extractGrid(html) ?: html, mainUrl)
         val home = document.select("div.movies-grid > a").mapNotNull { it.toSearchResult() }
-        if (home.isNotEmpty()) homeCache[url] = now to home
+        if (home.isNotEmpty()) {
+            homeCache.entries.removeAll { it.value.first < now - HOME_CACHE_TTL_MS }
+            homeCache[url] = now to home
+        }
         return newHomePageResponse(request.name, home)
     }
 
@@ -90,6 +210,7 @@ open class VegaMoviesProvider : MainAPI() {
         val href = this.attr("href")
         var posterUrl = img?.attr("src") ?: ""
         if (!posterUrl.contains("https:")) posterUrl = img?.attr("data-src") ?: ""
+        posterUrl = posterUrl.tmdbThumb()
 
         return newMovieSearchResponse(title, URI(href).path, TvType.Movie) {
             this.posterUrl = posterUrl
@@ -97,21 +218,26 @@ open class VegaMoviesProvider : MainAPI() {
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList? {
-        val json = app.get("$mainUrl/search.php?q=$query&page=$page").text
+        val json = withDomainRetry { app.get("$mainUrl/search.php?q=$query&page=$page").text }
         val response = tryParseJson<VegaSearchResponse>(json) ?: return null
         val results = response.hits.mapNotNull { hit ->
             val doc = hit.document
             val title = doc.post_title.replace("Download ", "")
             if (title.contains("18+")) return@mapNotNull null
             newMovieSearchResponse(title, doc.permalink, TvType.Movie) {
-                this.posterUrl = doc.post_thumbnail
+                this.posterUrl = doc.post_thumbnail.tmdbThumb()
             }
         }
         return newSearchResponseList(results)
     }
 
     override suspend fun load(url: String): LoadResponse? = coroutineScope {
-        val document = app.get(fixUrl(url), timeout = 15L).document
+        val pageHtml = withDomainRetry {
+            stripInlineAssets(app.get(fixUrl(url), timeout = 15L).text)
+        }
+        // Resolved after any re-point, so the base URI matches what was fetched.
+        val pageUrl = fixUrl(url)
+        val document = Jsoup.parse(pageHtml, pageUrl)
         var title = document.select("title").text().replace("Download ", "")
         var posterUrl = document.select("p > img").attr("src")
         val imdbUrl = document.select("a[href*=\"imdb\"]").attr("href")
@@ -127,10 +253,17 @@ open class VegaMoviesProvider : MainAPI() {
             "movie"
         }
 
+        // Cinemeta is a second, strictly sequential round trip -- it cannot even
+        // start until this page has been fetched and parsed, because the IMDB id
+        // lives in it. A movie page already prints name, year, rating and plot,
+        // so only a series is worth paying for: its episode names, stills and
+        // overviews exist nowhere else.
         val metaDeferred = async {
-            tryParseJson<ResponseData>(
-                app.get("$cinemeta_url/$tvtype/$imdbId.json", timeout = 10L).text
-            )
+            if (tvtype == "series" && imdbId.isNotBlank()) {
+                fetchMeta(tvtype, imdbId, 10_000L)
+            } else {
+                null
+            }
         }
 
         var description = document
@@ -140,9 +273,15 @@ open class VegaMoviesProvider : MainAPI() {
 
         var cast: List<String> = emptyList()
         var genre: List<String> = emptyList()
-        var imdbRating: String = ""
-        var year: String = ""
+        var imdbRating: String = pageRatingRegex.find(pageHtml)?.groupValues?.get(1).orEmpty()
+        var year: String = pageYearRegex.find(pageHtml)?.groupValues?.get(1).orEmpty()
         var background: String = posterUrl
+
+        // Prefer the page's own "Movie Name:" over the <title>, which carries the
+        // whole "Download ... 480p [460MB] | 720p ..." string.
+        pageNameRegex.find(pageHtml)?.groupValues?.get(1)?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { title = it }
 
         suspend fun awaitMeta(): ResponseData? {
             val responseData = metaDeferred.await()
@@ -166,6 +305,16 @@ open class VegaMoviesProvider : MainAPI() {
             val tvSeriesEpisodes = mutableListOf<Episode>()
             val episodesMap: MutableMap<Pair<Int, Int>, MutableList<String>> = mutableMapOf()
 
+            // A series page carries one "Watch Online" link for the whole show;
+            // the embed page behind it lists every episode, so fetch it
+            // alongside the download-link scrape.
+            val playDriveDeferred = async {
+                document.selectFirst("a[href*=playdrive]")?.attr("href")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { playDriveEpisodes(it) }
+                    .orEmpty()
+            }
+
             val scraped = hTags.amap { tag ->
                 val realSeasonRegex = Regex("""(?:Season |S)(\d+)""")
                 val realSeason = realSeasonRegex.find(tag.toString())?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -188,41 +337,55 @@ open class VegaMoviesProvider : MainAPI() {
                 val eurl = unilink?.attr("href")
                     ?: return@amap emptyList<Triple<Int, Int, String>>()
 
-                app.get(eurl, timeout = 10L).document.select("p > a")
-                    .map { it.attr("href") }
-                    .filter { it.contains("vcloud", true) }
-                    .mapIndexed { index, vcloudlink -> Triple(realSeason, index + 1, vcloudlink) }
+                extractorGate.withPermit {
+                    Jsoup.parse(stripInlineAssets(app.get(eurl, timeout = 10L).text), eurl)
+                        .select("p > a")
+                        .map { it.attr("href") }
+                        .filter { it.contains("vcloud", true) }
+                        .mapIndexed { index, vcloudlink -> Triple(realSeason, index + 1, vcloudlink) }
+                }
             }.flatten()
 
             for ((season, episode, vcloudlink) in scraped) {
                 episodesMap.getOrPut(Pair(season, episode)) { mutableListOf() }.add(vcloudlink)
             }
 
+            // PlayDrive goes last so the mirror list keeps its usual order, and
+            // an episode only PlayDrive has still shows up.
+            val playDriveList = playDriveDeferred.await()
+            for (pd in playDriveList) {
+                episodesMap.getOrPut(Pair(pd.season, pd.episode)) { mutableListOf() }.add(pd.url)
+            }
+
             val responseData = awaitMeta()
 
-            for ((key, value) in episodesMap) {
+            for ((key, value) in episodesMap.entries.sortedWith(compareBy({ it.key.first }, { it.key.second }))) {
                 val episodeInfo = responseData?.meta?.videos?.find { it.season == key.first && it.episode == key.second }
+                val playDriveInfo = playDriveList.find { it.season == key.first && it.episode == key.second }
                 val data = value.map { source ->
                     EpisodeLink(source)
                 }
                 tvSeriesEpisodes.add(
                     newEpisode(data) {
-                        this.name = episodeInfo?.name ?: episodeInfo?.title
+                        this.name = episodeInfo?.name ?: episodeInfo?.title ?: playDriveInfo?.title
                         this.season = key.first
                         this.episode = key.second
-                        this.posterUrl = episodeInfo?.thumbnail
-                        this.description = episodeInfo?.overview
+                        this.posterUrl =
+                            (episodeInfo?.thumbnail ?: playDriveInfo?.thumbnail)?.episodeThumb()
+                        this.description = episodeInfo?.overview ?: playDriveInfo?.overview
                     }
                 )
             }
 
             return@coroutineScope newTvSeriesLoadResponse(title, url, TvType.TvSeries, tvSeriesEpisodes) {
-                this.posterUrl = posterUrl
+                // Inlined cards instead of the real artwork: no request, and on a
+                // series that also drops Cinemeta's 117 KB metahub backdrop.
+                this.posterUrl = SERIES_POSTER
                 this.plot = description
                 this.tags = genre
                 this.score = Score.from10(imdbRating)
                 this.year = year.toIntOrNull() ?: year.substringBefore("–").toIntOrNull()
-                this.backgroundPosterUrl = background
+                this.backgroundPosterUrl = SERIES_BACKDROP
                 addActors(cast)
                 addImdbUrl(imdbUrl)
             }
@@ -236,27 +399,40 @@ open class VegaMoviesProvider : MainAPI() {
                 else labelledButtons.add(el to heading)
             }
 
-            val data = labelledButtons.amap { (button, label) ->
-                val link = fixUrl(button.attr("href"))
-                val html = app.get(link, timeout = 10L).text
-                vcloudHrefRegex.find(html)?.groupValues?.get(1).orEmpty() to label
-            }.filter { it.first.isNotBlank() }.map { EpisodeLink(it.first, it.second) } +
-                EpisodeLink(
-                    document.selectFirst("a[href*=playdrive]")?.attr("href")
-                        ?.takeIf { it.isNotBlank() } ?: PLAYDRIVE_MISSING
-                )
+            // Each button points at an intermediate page holding one vcloud
+            // href. Fetching all of them here is what made opening a movie
+            // cost a request per quality, so the href is carried as-is and
+            // that hop happens in loadLinks -- warmed in the background for
+            // the first couple of qualities, which is what Play usually wants.
+            val data = labelledButtons.mapNotNull { (button, label) ->
+                // Test the raw attribute: fixUrl("") resolves to mainUrl, which
+                // would smuggle the home page in as a playable source.
+                button.attr("href").takeIf { it.isNotBlank() }
+                    ?.let { EpisodeLink(fixUrl(it), label) }
+            } + EpisodeLink(
+                document.selectFirst("a[href*=playdrive]")?.attr("href")
+                    ?.takeIf { it.isNotBlank() } ?: PLAYDRIVE_MISSING
+            )
 
-            prefetchVCloudLinks(data.filter { it.source.contains("vcloud") }.take(2).map { it.source })
+            // Warm the one quality most people actually press. Two chains were
+            // ~150 KB of background traffic competing with this page's own
+            // render; one is half that, and 720p is the pick it was usually
+            // spent on anyway. No 720p on this title -> fall back to the first
+            // button so Play is still warm.
+            val warmable = data.filterNot { it.source.contains("playdrive") }
+            val target = warmable.firstOrNull { it.label?.contains("720p", true) == true }
+                ?: warmable.firstOrNull()
+            prefetchIntermediateLinks(listOfNotNull(target?.let { it.source to it.label }))
 
             awaitMeta()
 
             return@coroutineScope newMovieLoadResponse(title, url, TvType.Movie, data) {
-                this.posterUrl = posterUrl
+                this.posterUrl = MOVIE_POSTER
                 this.plot = description
                 this.tags = genre
                 this.score = Score.from10(imdbRating)
                 this.year = year.toIntOrNull()
-                this.backgroundPosterUrl = background
+                this.backgroundPosterUrl = MOVIE_BACKDROP
                 addActors(cast)
                 addImdbUrl(imdbUrl)
             }
@@ -272,10 +448,15 @@ open class VegaMoviesProvider : MainAPI() {
         val sources = parseJson<ArrayList<EpisodeLink>>(data)
         sources.amap {
             val source = it.source
-            when {
-                source.contains("playdrive") -> resolvePlayDrive(source, callback)
-                source.contains("vcloud") -> VCloud(it.label).getUrl(source, "", subtitleCallback, callback)
-                else -> loadExtractor(source, "", subtitleCallback, callback)
+            extractorGate.withPermit {
+                when {
+                    source.contains("playdrive") -> resolvePlayDrive(source, callback)
+                    // The series branch still yields vcloud URLs directly.
+                    source.contains("vcloud") ->
+                        VCloud(it.label).getUrl(source, "", subtitleCallback, callback)
+                    else ->
+                        resolveIntermediateLink(source, it.label, subtitleCallback, callback)
+                }
             }
         }
         return true
