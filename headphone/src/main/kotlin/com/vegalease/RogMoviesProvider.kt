@@ -3,7 +3,7 @@ package com.vegalease
 import com.lagradost.cloudstream3.*
 
 class RogMoviesProvider : VegaMoviesProvider() {
-    override var mainUrl = "https://rogmovies.beauty"
+    override var mainUrl = DomainDefaults.ROGMOVIES
     override var name = "RogMovies"
     override val hasMainPage = true
     override var lang = "hi"

@@ -1,0 +1,38 @@
+name: Update Domains
+
+on:
+  schedule:
+    # Runs every 3 days at 00:00 UTC
+    - cron: "0 0 */3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-domains:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve domains from vglist.pics
+        run: python3 -B .github/scripts/update_domains.py
+
+      - name: Commit and push updated README.md
+        run: |
+          if git diff --quiet README.md; then
+            echo "README.md unchanged; nothing to commit."
+            exit 0
+          fi
+          git config --local user.email "actions@github.com"
+          git config --local user.name "GitHub Actions"
+          git add README.md
+          git commit -m "chore: update domains in README.md"
+          git push
+

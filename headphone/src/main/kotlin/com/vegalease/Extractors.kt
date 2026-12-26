@@ -86,8 +86,33 @@ private val bareUrlRegex =
 private val vglistNoiseRegex =
     Regex("""google|gstatic|cloudflare|jsdelivr|w3\.org|schema\.org|jquery|fontawesome""",
         RegexOption.IGNORE_CASE)
+private val fullSiteRedirectRegex =
+    Regex("""t\.href\s*=\s*["']([^"']*\?re=[^"']+)["']""", RegexOption.IGNORE_CASE)
 
 private val resolvedDomains = ConcurrentHashMap<String, String>()
+private val readmeDomains = ConcurrentHashMap<String, String>()
+
+private const val README_RAW_URL =
+    "https://raw.githubusercontent.com/Akshat-Jain737/TestPlugins/master/README.md"
+
+// Checks README.md on GitHub so manual phone edits or scheduled updates take
+// effect immediately without needing a plugin rebuild.
+suspend fun resolveFromReadme(key: String): String? {
+    readmeDomains[key]?.let { return it }
+    return try {
+        val text = app.get(README_RAW_URL, timeout = 10L).text
+        val regex = Regex("""\*\*$key:\*\*\s*(https?://[^\s<>]+)""", RegexOption.IGNORE_CASE)
+        regex.find(text)?.groupValues?.get(1)?.trimEnd('/')
+            ?.takeIf { it.startsWith("http") }
+            ?.also {
+                readmeDomains[key] = it
+                Log.d("Vega", "README resolved $key -> $it")
+            }
+    } catch (e: Exception) {
+        Log.d("Vega", "README lookup failed for $key: ${e.message}")
+        null
+    }
+}
 
 // Returns null rather than throwing, so a caller that cannot resolve simply
 // keeps the domain it already had.
@@ -104,7 +129,15 @@ suspend fun resolveSiteUrl(key: String): String? {
 
         val response = app.get(target, timeout = 20L)
         if (!response.isSuccessful) return null
-        getBaseUrl(response.url)
+        val fullSitePath = fullSiteRedirectRegex.find(response.text)?.groupValues?.get(1)
+        val finalResponse = if (fullSitePath != null) {
+            val nextUrl = if (fullSitePath.startsWith("http")) fullSitePath
+            else "${getBaseUrl(response.url).trimEnd('/')}/${fullSitePath.trimStart('/')}"
+            app.get(nextUrl, timeout = 20L).takeIf { it.isSuccessful } ?: response
+        } else {
+            response
+        }
+        getBaseUrl(finalResponse.url)
             .takeIf { it.startsWith("http") }
             ?.also {
                 resolvedDomains[key] = it

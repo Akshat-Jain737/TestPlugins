@@ -19,7 +19,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 open class VegaMoviesProvider : MainAPI() {
-    override var mainUrl = "https://vegamovies.latino"
+    override var mainUrl = DomainDefaults.VEGAMOVIES
     override var name = "VegaMovies"
     override val hasMainPage = true
     override var lang = "hi"
@@ -29,20 +29,26 @@ open class VegaMoviesProvider : MainAPI() {
     // Which vglist.pics button this provider corresponds to.
     protected open val vglistKey = "vegamovies"
 
+    private val homeCache: ConcurrentHashMap<String, Pair<Long, List<SearchResponse>>>
+        get() = providerHomeCaches.getOrPut(vglistKey) { ConcurrentHashMap() }
+
     // mainPage is a `val` built from mainUrl when the provider is constructed,
     // so a domain resolved later would never reach the home rows. The paths are
     // identical across domains, so swap just the host at request time.
     private fun String.onCurrentDomain(): String =
         replace(Regex("^https?://[^/]+"), mainUrl)
 
-    // The hardcoded domain stays the fast path: nothing consults vglist until a
-    // request actually fails, so a stale entry there cannot break a setup that
-    // works. On a failure, re-resolve once and retry.
+    // The hardcoded domain stays the fast path: nothing consults README.md or
+    // vglist until a request actually fails, so a stale entry there cannot
+    // break a setup that works. On a failure, check README.md first (for
+    // phone/scheduled updates), then fall back to vglist.pics and retry once.
     protected suspend fun <T> withDomainRetry(block: suspend () -> T): T =
         try {
             block()
         } catch (e: Exception) {
-            val fresh = resolveSiteUrl(vglistKey) ?: throw e
+            val fresh = resolveFromReadme(vglistKey)?.takeIf { it != mainUrl }
+                ?: resolveSiteUrl(vglistKey)
+                ?: throw e
             // Same domain back means the failure was not the domain's fault.
             if (fresh == mainUrl) throw e
             Log.d("Vega", "re-pointing $name: $mainUrl -> $fresh")
@@ -527,8 +533,10 @@ open class VegaMoviesProvider : MainAPI() {
 
     companion object {
         // The sites send Cache-Control: no-store, so OkHttp can never reuse a
-        // response. Rows are cached here instead, shared by all providers.
+        // response. Rows are cached per provider (`vglistKey`) so VegaMovies
+        // and RogMovies never overwrite or expire each other's rows.
         private const val HOME_CACHE_TTL_MS = 10 * 60 * 1000L
-        private val homeCache = ConcurrentHashMap<String, Pair<Long, List<SearchResponse>>>()
+        private val providerHomeCaches =
+            ConcurrentHashMap<String, ConcurrentHashMap<String, Pair<Long, List<SearchResponse>>>>()
     }
 }
