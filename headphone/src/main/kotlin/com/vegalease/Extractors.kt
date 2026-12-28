@@ -46,24 +46,6 @@ fun getIndexQuality(str: String?): Int {
     }
 }
 
-private const val DYNAMIC_URLS_JSON =
-    "https://raw.githubusercontent.com/SaurabhKaperwan/Utils/refs/heads/main/urls.json"
-
-private var dynamicUrlsCache: Map<String, String>? = null
-
-suspend fun getLatestBaseUrl(baseUrl: String, source: String): String {
-    val urls = dynamicUrlsCache ?: run {
-        val fetched = try {
-            app.get(DYNAMIC_URLS_JSON, timeout = 10L).parsedSafe<Map<String, String>>().orEmpty()
-        } catch (e: Exception) {
-            emptyMap()
-        }
-        if (fetched.isNotEmpty()) dynamicUrlsCache = fetched
-        fetched
-    }
-    return urls[source]?.takeIf { it.isNotBlank() } ?: baseUrl
-}
-
 // Both live sites link to vglist.pics as their index, and it carries a button
 // per site whose destination sits in plain JS on the page -- one request, one
 // regex, no WebView. Note vglist.nl is a different, stale chain (three landing
@@ -172,10 +154,10 @@ private fun pruneLinkCaches() {
 // again inside a held permit would deadlock.
 val extractorGate = Semaphore(4)
 
-private val vcloudHrefRegex = Regex("href=\"([^\"]*vcloud[^\"]*)\"", RegexOption.IGNORE_CASE)
+private val vcloudHrefRegex = Regex("""href=["']([^"']*(?:vcloud|hubcloud)[^"']*)["']""", RegexOption.IGNORE_CASE)
 
 // A movie page's download button points at an intermediate page whose only
-// useful content is a single vcloud href. Walking that hop at load time cost
+// useful content is a single vcloud/hubcloud href. Walking that hop at load time cost
 // one request per quality before the page could even open, so it happens at
 // play time instead.
 private suspend fun intermediateVCloudHref(url: String): String? {
@@ -433,9 +415,7 @@ private fun mirrorPriority(text: String, link: String): Int = when {
     text.contains("FSLv2") -> 2
     text.contains("Mega Server") -> 3
     text.contains("Download File") -> 4
-    text.contains("BuzzServer") -> 5
-    text.contains("Gofile") -> 6
-    else -> 7
+    else -> 5
 }
 
 open class VCloud(private val labelHint: String? = null) : ExtractorApi() {
@@ -469,30 +449,16 @@ open class VCloud(private val labelHint: String? = null) : ExtractorApi() {
         val collected = Collections.synchronizedList(mutableListOf<ExtractorLink>())
         val emit: (ExtractorLink) -> Unit = { collected.add(it); callback(it) }
 
-        var baseUrl = getBaseUrl(url)
+        val baseUrl = getBaseUrl(url)
+        val doc = Jsoup.parse(hedgedGet(url), baseUrl)
 
-        val latestBaseUrl = if(url.contains("hubcloud")) {
-            getLatestBaseUrl(baseUrl, "hubcloud")
-        } else {
-            getLatestBaseUrl(baseUrl, "vcloud")
-        }
-
-        var newUrl = url
-
-        if(baseUrl != latestBaseUrl) {
-            newUrl = url.replace(baseUrl, latestBaseUrl)
-            baseUrl = latestBaseUrl
-        }
-
-        val doc = Jsoup.parse(hedgedGet(newUrl), baseUrl)
-
-        var link = if(newUrl.contains("/video/")) {
-            doc.selectFirst("div.vd > center > a") ?. attr("href") ?: ""
+        var link = if(url.contains("/video/") || url.contains("/box/")) {
+            doc.selectFirst("div.vd > center > a, a#download")?.attr("href") ?: ""
         }
         else {
             val scriptTag = doc.selectFirst("script:containsData(url)")?.toString() ?: ""
 
-            if(newUrl.contains("vcloud")) {
+            if(url.contains("vcloud")) {
                 extractDoubleAtob(scriptTag) ?: ""
             } else {
                 Regex("var url = '([^']*)'").find(scriptTag) ?. groupValues ?. get(1) ?: ""
@@ -528,42 +494,26 @@ open class VCloud(private val labelHint: String? = null) : ExtractorApi() {
         // plain href -- so neither costs a request, and emitting them in that
         // order puts the two fastest mirrors at the head of the player's list.
         // The page's own order is arbitrary and `amap` made it worse by racing.
-        val ordered = document.select("h2 a.btn")
+        val ordered = document.select("h2 a.btn, a.btn")
+            .distinctBy { it.attr("href") }
             .sortedBy { mirrorPriority(it.text(), it.attr("href")) }
 
-        val costly = mutableListOf<Element>()
         for (button in ordered) {
             val link = button.attr("href")
             val text = button.text()
             when {
                 link.contains("pixeldra") -> {
-                    val pixelLink = extractPxlUrl(document.toString())
-                    if (pixelLink != null) {
-                        val baseUrlLink = getBaseUrl(pixelLink)
-                        val finalURL = if (pixelLink.contains("download", true)) pixelLink
-                        else "$baseUrlLink/api/file/${pixelLink.substringAfterLast("/")}?download"
-                        myCallback(finalURL, "[Pixeldrain]")
-                    }
+                    val pixelLink = extractPxlUrl(document.toString()) ?: link
+                    val baseUrlLink = getBaseUrl(pixelLink)
+                    val finalURL = if (pixelLink.contains("download", true)) pixelLink
+                    else "$baseUrlLink/api/file/${pixelLink.substringAfterLast("/")}?download"
+                    myCallback(finalURL, "[Pixeldrain]")
                 }
                 text.contains("FSL Server") -> myCallback(link, "[FSL Server]")
                 text.contains("FSLv2") -> myCallback(link, "[FSLv2 Server]")
                 text.contains("Mega Server") -> myCallback(link, "[Mega Server]")
                 text.contains("Download File") -> myCallback(link)
-                // These two are the only mirrors that still need network, so
-                // they go last and run in parallel once the free ones are listed.
-                text.contains("BuzzServer") || text.contains("Gofile") -> costly.add(button)
                 else -> Log.d("Error", "No Server matched")
-            }
-        }
-
-        costly.amap { button ->
-            val link = button.attr("href")
-            if (button.text().contains("BuzzServer")) {
-                val dlink = app.get("$link/download", referer = link, allowRedirects = false)
-                    .headers["hx-redirect"].orEmpty()
-                if (dlink.isNotEmpty()) myCallback(getBaseUrl(link) + dlink, "[BuzzServer]")
-            } else {
-                loadExtractor(link, "", subtitleCallback, emit)
             }
         }
 

@@ -1,6 +1,5 @@
 package com.vegaplay
 
-import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
@@ -8,7 +7,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
-import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
@@ -30,15 +28,6 @@ class VegaPlayProvider : MainAPI() {
         LATEST_ROW to "Home",
         "tag=netflix" to "Netflix",
         "tag=prime-video" to "Amazon Prime",
-        "tag=jiohotstar" to "JioHotstar",
-        "tag=zee5" to "ZEE5",
-        "tag=sonyliv" to "SonyLIV",
-        "type=movie" to "Movies",
-        "type=series" to "Web Series",
-        "industry=hollywood" to "Hollywood",
-        "industry=bollywood" to "Bollywood",
-        "tag=south" to "South",
-        "industry=korean" to "Korean",
     )
 
     // TMDB puts a width in the path and the site asks for one far larger than
@@ -173,14 +162,16 @@ class VegaPlayProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         val pageUrl = fixUrl(url)
         val html = app.get(pageUrl, timeout = 20L).text
-        val play = extractJsObject(html, "__PA_PLAY__")?.let { tryParseJson<PaPlay>(it) }
+        val playObject = extractJsObject(html, "__PA_PLAY__")
+        val sealKey = extractSealKey(html)
+        val play = playObject?.let { tryParseJson<PaPlay>(it) }
         val item = play?.item
 
         // A series page lands on one episode but ships the whole show beside
         // it, so this single fetch covers every season.
         val series = extractJsObject(html, "__PA_SERIES__")?.let { tryParseJson<PaSeries>(it) }
         if (series != null && !series.seasons.isNullOrEmpty()) {
-            return seriesResponse(pageUrl, series, item)
+            return seriesResponse(pageUrl, series, item, playObject, sealKey, play)
         }
 
         val title = item?.title
@@ -188,8 +179,12 @@ class VegaPlayProvider : MainAPI() {
             ?: Jsoup.parse(html).selectFirst("title")?.text()?.substringBefore(" — ")?.trim()
             ?: return null
 
+        // Start unlocking and mirror-checking in the background now so Play
+        // hits a prepared cache entry without re-fetching pageUrl.
+        warmPlayStream(pageUrl, playObject, sealKey, play)
+
         // data is the page URL, not a master: the masters are signed and
-        // short-lived, so loadLinks re-resolves at play time.
+        // short-lived, so loadLinks reads the pre-warmed or refreshed link.
         return newMovieLoadResponse(title, pageUrl, TvType.Movie, pageUrl) {
             val movie = play?.movie
             this.posterUrl = (item?.poster ?: movie?.poster_url)?.tmdbWidth("w500")
@@ -209,6 +204,9 @@ class VegaPlayProvider : MainAPI() {
         pageUrl: String,
         series: PaSeries,
         item: PaItem?,
+        playObject: String?,
+        sealKey: String?,
+        play: PaPlay?,
     ): LoadResponse? {
         // Without the show key there is no episode URL to build, so there is
         // nothing playable to return -- better an honest failure than a list of
@@ -240,6 +238,18 @@ class VegaPlayProvider : MainAPI() {
             }
         }.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
 
+        // Pre-warm the landed episode if its built URL matches __PA_PLAY__.
+        val landedSeason = item?.season
+        val landedEpisode = item?.episode
+        val landedEpisodeUrl = if (landedSeason != null && landedEpisode != null) {
+            "$mainUrl$root/$key/s-%02d/ep-%02d".format(landedSeason, landedEpisode)
+        } else {
+            play?.watch_url?.substringBefore('?')?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+        }
+        if (landedEpisodeUrl != null && episodes.any { it.data == landedEpisodeUrl }) {
+            warmPlayStream(landedEpisodeUrl, playObject, sealKey, play)
+        }
+
         val title = series.title ?: item?.show_title ?: item?.title.orEmpty()
         return newTvSeriesLoadResponse(title, pageUrl, TvType.TvSeries, episodes) {
             this.posterUrl = (series.poster ?: item?.poster)?.tmdbWidth("w500")
@@ -268,64 +278,43 @@ class VegaPlayProvider : MainAPI() {
         val pageUrl = fixUrl(data)
         val stream = resolvePlayStream(pageUrl) ?: return false
 
-        // The signed path is valid on every mirror the payload publishes, so a
-        // dead primary host is recoverable without re-solving the puzzle. Stop
-        // after the first mirror: past that a failure is the network, not the
-        // host, and each attempt is costing the user a visible wait.
-        val candidates = listOfNotNull(stream.master, stream.onMirror(0))
-        var master = stream.master
-        var playlist: String? = null
-        for (candidate in candidates) {
-            playlist = withTimeoutOrNull(2500L) {
-                try {
-                    app.get(candidate, referer = pageUrl, timeout = 15L).text
-                        .takeIf { it.contains("#EXTM3U") }
-                } catch (e: Exception) {
-                    null
-                }
-            }
-            if (playlist != null) {
-                master = candidate
-                break
-            }
-            Log.d(TAG, "master not served by ${candidate.substringBefore("/range/")}")
-        }
+        // Never block link delivery waiting for playlist checks: use __PA_PLAY__
+        // metadata immediately, put the fastest verified/known mirror first,
+        // and emit all remaining mirrors as backups.
+        val orderedMirrors = stream.orderedCandidates()
+        if (orderedMirrors.isEmpty()) return false
 
-        val best = playlist?.let { bestVariantQuality(it) }
-        val languages = playlist?.let { audioLanguages(it) }.orEmpty()
+        val best = stream.bestQuality
+        val langSuffix = if (stream.languages.isNotEmpty()) " · ${stream.languages.joinToString("/")}" else ""
+        val qualityLabel = best?.let { "${it}p" } ?: "[HLS]"
+        val linkQuality = qualityOrUnknown(best)
 
-        // Reading the master only buys the row's label. Never let it hold the
-        // link back: on a miss the player still gets the same adaptive stream,
-        // just unlabelled.
-        val label = buildString {
-            append("VegaPlay ")
-            append(best?.let { "${it}p" } ?: "[HLS]")
-            append(" Auto")
-            if (languages.isNotEmpty()) append(" · ${languages.joinToString("/")}")
-        }
-
-        // One link for the whole master, not one per variant. Every
+        // One adaptive master link per mirror, not one per variant. Every
         // #EXT-X-STREAM-INF here carries AUDIO="audio" and video-only CODECS --
         // the audio renditions are a separate group -- so a per-quality link
         // would play silent. Handed the master, the player lists both the
         // qualities and the named audio tracks in its own Track menu, which is
-        // the only place a real audio switch can happen. The manifest's
-        // subtitle rendition arrives the same way, so subtitleCallback is
-        // deliberately unused.
-        callback(
-            newExtractorLink(
-                this.name,
-                label,
-                master,
-                ExtractorLinkType.M3U8
-            ) {
-                // The CDN 302s to google.com with no referer or a foreign one.
-                // It is folded into the playback headers, so the renditions and
-                // segments inherit it.
-                this.referer = pageUrl
-                this.quality = qualityOrUnknown(best)
+        // the only place a real audio switch can happen.
+        orderedMirrors.forEachIndexed { index, mirrorUrl ->
+            val label = if (index == 0) {
+                "VegaPlay $qualityLabel Auto$langSuffix"
+            } else {
+                "VegaPlay $qualityLabel Auto (Backup $index)$langSuffix"
             }
-        )
+            callback(
+                newExtractorLink(
+                    this.name,
+                    label,
+                    mirrorUrl,
+                    ExtractorLinkType.M3U8
+                ) {
+                    // The CDN requires pageUrl as referer, inherited by
+                    // renditions and segments.
+                    this.referer = pageUrl
+                    this.quality = linkQuality
+                }
+            )
+        }
         return true
     }
 

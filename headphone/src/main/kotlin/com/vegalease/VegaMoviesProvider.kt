@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.api.Log
 import java.net.URI
+import java.text.Normalizer
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -305,7 +306,7 @@ open class VegaMoviesProvider : MainAPI() {
         }
 
         if (tvtype == "series") {
-            val hTags = document.select("main > h3:matches((?i)(4K|[0-9]*0p)),main > h5:matches((?i)(4K|[0-9]*0p))")
+            val hTags = document.select("main h3:matches((?i)(4K|[0-9]*0p)),main h5:matches((?i)(4K|[0-9]*0p))")
                 .filter { element -> !element.text().contains("Zip", true) }
 
             val tvSeriesEpisodes = mutableListOf<Episode>()
@@ -332,23 +333,31 @@ open class VegaMoviesProvider : MainAPI() {
                     tag.select("a")
                 }
 
+                // NFKC folds mathematical bold glyphs like "𝗘𝗣𝗜𝗦𝗢𝗗𝗘 𝗟𝗜𝗡𝗞𝗦" to ASCII.
+                fun Element.normText() = Normalizer.normalize(text(), Normalizer.Form.NFKC)
                 val unilink = aTags.find {
                     it.text().contains("V-Cloud", ignoreCase = true) ||
                     it.text().contains("Episode", ignoreCase = true) ||
                     it.text().contains("Download", ignoreCase = true)
+                    val label = it.normText()
+                    label.contains("V-Cloud", ignoreCase = true) ||
+                    label.contains("Episode", ignoreCase = true) ||
+                    label.contains("Download", ignoreCase = true)
                 } ?: aTags.find {
                     it.text().contains("G-Direct", ignoreCase = true)
+                    it.normText().contains("G-Direct", ignoreCase = true)
                 }
 
                 val eurl = unilink?.attr("href")
                     ?: return@amap emptyList<Triple<Int, Int, String>>()
 
                 extractorGate.withPermit {
-                    Jsoup.parse(stripInlineAssets(app.get(eurl, timeout = 10L).text), eurl)
+                    val links = Jsoup.parse(stripInlineAssets(app.get(eurl, timeout = 10L).text), eurl)
                         .select("p > a")
                         .map { it.attr("href") }
-                        .filter { it.contains("vcloud", true) }
-                        .mapIndexed { index, vcloudlink -> Triple(realSeason, index + 1, vcloudlink) }
+                    links.filter { it.contains("vcloud", true) }
+                        .ifEmpty { links.filter { it.contains("hubcloud", true) } }
+                        .mapIndexed { index, hostLink -> Triple(realSeason, index + 1, hostLink) }
                 }
             }.flatten()
 
@@ -457,8 +466,8 @@ open class VegaMoviesProvider : MainAPI() {
             extractorGate.withPermit {
                 when {
                     source.contains("playdrive") -> resolvePlayDrive(source, callback)
-                    // The series branch still yields vcloud URLs directly.
-                    source.contains("vcloud") ->
+                    // The series branch still yields vcloud/hubcloud URLs directly.
+                    source.contains("vcloud") || source.contains("hubcloud") ->
                         VCloud(it.label).getUrl(source, "", subtitleCallback, callback)
                     else ->
                         resolveIntermediateLink(source, it.label, subtitleCallback, callback)
